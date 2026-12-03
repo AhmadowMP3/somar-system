@@ -812,6 +812,8 @@ export const t = {
       stopped: 'متوقف',
       offline: 'غير متصل',
       noFix: 'لا يوجد موقع بعد',
+      noGps: 'بدون إشارة GPS',
+      noGpsHint: 'غير مؤكد (آخر مكان معروف)',
       stale: 'موقع قديم',
       speed: 'السرعة',
       kmh: (n: number) => `${n} كم/س`,

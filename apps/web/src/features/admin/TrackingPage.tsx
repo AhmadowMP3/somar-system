@@ -52,7 +52,7 @@ type TrackEvent = {
   geofence: string | null;
 };
 
-type BusState = 'moving' | 'stopped' | 'offline' | 'stale' | 'noFix';
+type BusState = 'moving' | 'stopped' | 'offline' | 'stale' | 'noGps' | 'noFix';
 
 /** A position older than this is shown as old: the bus is not where the map says any more. */
 const STALE_MS = 10 * 60_000;
@@ -67,6 +67,7 @@ const COLORS: Record<BusState, string> = {
   stopped: '#2B2F36',
   offline: '#8A8F98',
   stale: '#B7791F',
+  noGps: '#8A8F98',
   noFix: '#8A8F98',
 };
 
@@ -74,6 +75,8 @@ export function busState(bus: TrackedBus, now: number): BusState {
   const p = bus.tracker?.position;
   if (!bus.tracker || !p) return 'noFix';
   if (bus.tracker.status !== 'online') return 'offline';
+  // connected but without a satellite fix: the point is only the last known place
+  if (!p.valid) return 'noGps';
   if (now - new Date(p.fix_time).getTime() > STALE_MS) return 'stale';
   return p.speed_kmh >= 3 ? 'moving' : 'stopped';
 }
@@ -402,11 +405,12 @@ function TrackingMap({
       const state = busState(bus, now);
       const color = COLORS[state];
       const sos = p.alarm === 'sos';
+      const unsure = state === 'noGps' || state === 'offline' || state === 'stale';
       const arrow =
         state === 'moving'
           ? `<span style="display:inline-block;transform:rotate(${p.course}deg);margin-inline-start:4px">&#x25B2;</span>`
           : '';
-      const html = `<span style="display:inline-flex;align-items:center;white-space:nowrap;padding:4px 10px;border-radius:9999px;background:${color};color:#fff;font:700 13px/1 system-ui,sans-serif;border:2px solid ${sos ? '#B0121D' : '#fff'};box-shadow:0 1px 5px rgba(0,0,0,.4);transform:translate(-50%,-50%)">&#x1F68C; ${escapeHtml(bus.bus_number)}${arrow}</span>`;
+      const html = `<span style="display:inline-flex;align-items:center;white-space:nowrap;padding:4px 10px;border-radius:9999px;background:${color};color:#fff;font:700 13px/1 system-ui,sans-serif;border:2px solid ${sos ? '#B0121D' : '#fff'};box-shadow:0 1px 5px rgba(0,0,0,.4);opacity:${unsure ? 0.7 : 1};${state === 'noGps' ? 'border-style:dashed;' : ''}transform:translate(-50%,-50%)">&#x1F68C; ${escapeHtml(bus.bus_number)}${arrow}</span>`;
       const popup =
         `<div dir="rtl" style="text-align:right"><b>${escapeHtml(bus.bus_number)}</b> · ${escapeHtml(bus.plate_number)}<br/>` +
         `${escapeHtml(t.admin.tracking.speed)}: ${p.speed_kmh} · ${escapeHtml(formatTime(p.fix_time))}</div>`;
@@ -477,7 +481,7 @@ function BusTrackCard({ bus, now, onFocus, onCommands }: { bus: TrackedBus; now:
   const tr = t.admin.tracking;
   const state = busState(bus, now);
   const p = bus.tracker?.position;
-  const tone = state === 'moving' ? 'success' : state === 'stopped' ? 'info' : state === 'stale' ? 'warning' : 'neutral';
+  const tone = state === 'moving' ? 'success' : state === 'stopped' ? 'info' : state === 'stale' || state === 'noGps' ? 'warning' : 'neutral';
   const alarm = p?.alarm ? (tr.alarm[p.alarm] ?? p.alarm) : null;
   return (
     <Card className="space-y-3 p-4" data-testid="track-card">
@@ -504,9 +508,13 @@ function BusTrackCard({ bus, now, onFocus, onCommands }: { bus: TrackedBus; now:
           <dt className="text-muted">{tr.speed}</dt>
           <dd className="num font-semibold">{tr.kmh(p.speed_kmh)}</dd>
           <dt className="text-muted">{tr.lastFix}</dt>
-          <dd className="num font-semibold" title={formatDateTime(p.fix_time)}>
-            {ago(now - new Date(p.fix_time).getTime())}
-          </dd>
+          {p.valid ? (
+            <dd className="num font-semibold" title={formatDateTime(p.fix_time)}>
+              {ago(now - new Date(p.fix_time).getTime())}
+            </dd>
+          ) : (
+            <dd className="font-semibold text-warning">{tr.noGpsHint}</dd>
+          )}
           {p.ignition != null ? (
             <>
               <dt className="text-muted">{tr.ignition}</dt>
