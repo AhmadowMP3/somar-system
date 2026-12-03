@@ -1,9 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type * as Leaflet from 'leaflet';
-import { Bell, Bus, Crosshair, MapPinPlus, Radio, Settings2, Trash2 } from 'lucide-react';
+import { Bell, Bus, CheckCircle2, Crosshair, Loader2, MapPinPlus, MessageSquareText, Radio, Settings2, Trash2 } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { formatDateTime, formatTime } from '@somar/shared';
+import { formatDateTime, formatPhoneDisplay, formatTime } from '@somar/shared';
 import { ConfirmDialog, Dialog, useToast } from '@/components/ui/overlay';
 import { Badge, Button, Card, CardTitle, Field, Input, Select } from '@/components/ui/primitives';
 import { EmptyState, PageHeader, QueryState } from '@/components/ui/states';
@@ -35,6 +35,7 @@ type TrackedBus = {
   plate_number: string;
   is_active: boolean;
   tracker_imei: string | null;
+  tracker_sim: string | null;
   speed_limit_kmh: number | null;
   tracker: { device_id: number; status: string; last_update: string | null; position: Position | null } | null;
 };
@@ -222,6 +223,9 @@ function Tracking({ universityId, data }: { universityId: string; data: Tracking
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [focus, setFocus] = useState<{ id: string; at: number } | null>(null);
   const [commandsFor, setCommandsFor] = useState<TrackedBus | null>(null);
+  // kept by id so the dialog sees the bus's live state (it waits for the tracker to connect)
+  const [setupFor, setSetupFor] = useState<string | null>(null);
+  const setupBus = setupFor ? tracked.find((b) => b.id === setupFor) : undefined;
   const [picking, setPicking] = useState(false);
   const [draft, setDraft] = useState<{ lat: number; lng: number } | null>(null);
   const shown = tracked.filter((b) => !hidden.has(b.id));
@@ -299,7 +303,13 @@ function Tracking({ universityId, data }: { universityId: string; data: Tracking
       <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3" data-testid="track-list">
         {shown.map((bus) => (
           <li key={bus.id}>
-            <BusTrackCard bus={bus} now={now} onFocus={() => setFocus({ id: bus.id, at: Date.now() })} onCommands={() => setCommandsFor(bus)} />
+            <BusTrackCard
+              bus={bus}
+              now={now}
+              onFocus={() => setFocus({ id: bus.id, at: Date.now() })}
+              onCommands={() => setCommandsFor(bus)}
+              onSetup={() => setSetupFor(bus.id)}
+            />
           </li>
         ))}
       </ul>
@@ -310,6 +320,7 @@ function Tracking({ universityId, data }: { universityId: string; data: Tracking
       </div>
 
       {commandsFor ? <CommandsDialog bus={commandsFor} universityId={universityId} onClose={() => setCommandsFor(null)} /> : null}
+      {setupBus ? <SetupDialog bus={setupBus} onClose={() => setSetupFor(null)} /> : null}
       {draft ? <ZoneDialog universityId={universityId} point={draft} onClose={() => setDraft(null)} /> : null}
     </div>
   );
@@ -481,7 +492,19 @@ function ago(ms: number): string {
   return `منذ ${Math.round(h / 24)} يوم`;
 }
 
-function BusTrackCard({ bus, now, onFocus, onCommands }: { bus: TrackedBus; now: number; onFocus: () => void; onCommands: () => void }) {
+function BusTrackCard({
+  bus,
+  now,
+  onFocus,
+  onCommands,
+  onSetup,
+}: {
+  bus: TrackedBus;
+  now: number;
+  onFocus: () => void;
+  onCommands: () => void;
+  onSetup: () => void;
+}) {
   const tr = t.admin.tracking;
   const state = busState(bus, now);
   const p = bus.tracker?.position;
@@ -547,6 +570,17 @@ function BusTrackCard({ bus, now, onFocus, onCommands }: { bus: TrackedBus; now:
         <Button size="sm" variant="secondary" onClick={onCommands} disabled={!bus.tracker} data-testid="track-commands">
           <Settings2 className="h-4 w-4" aria-hidden />
           {tr.commands}
+        </Button>
+        <Button
+          size="sm"
+          // a tracker that never reached the platform needs setting up first
+          variant={state === 'noFix' && bus.tracker?.status !== 'online' ? 'secondary' : 'outline'}
+          className="col-span-2"
+          onClick={onSetup}
+          data-testid="track-setup"
+        >
+          <MessageSquareText className="h-4 w-4" aria-hidden />
+          {tr.setup}
         </Button>
       </div>
     </Card>
@@ -658,6 +692,104 @@ function CommandsDialog({ bus, universityId, onClose }: { bus: TrackedBus; unive
           <Button className="w-full sm:w-auto" onClick={onClose}>
             {t.common.close}
           </Button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+type SmsState = 'Pending' | 'Processed' | 'Sent' | 'Delivered' | 'Failed' | 'Cancelling' | 'Cancelled';
+type SetupResult = { sent_at: string; messages: { id: string; kind: 'apn' | 'server' }[] };
+
+/** States after which a text will not change any more. */
+const SMS_DONE = new Set<SmsState>(['Delivered', 'Failed', 'Cancelled']);
+/** After this long without the tracker connecting, the dialog suggests checking it and sending again. */
+const SETUP_SLOW_MS = 4 * 60_000;
+
+/**
+ * Texts a new tracker its settings through the platform's phone gateway, shows where each text is,
+ * then waits for the tracker to reach the platform (read from the live bus state).
+ */
+function SetupDialog({ bus, onClose }: { bus: TrackedBus; onClose: () => void }) {
+  const tr = t.admin.tracking;
+  const toast = useToast();
+  const [result, setResult] = useState<SetupResult | null>(null);
+  const now = useNow();
+  const send = useMutation({
+    mutationFn: () => api.post<SetupResult>(`/tracking/buses/${bus.id}/setup`),
+    onSuccess: setResult,
+    onError: (e) => toast.error(errorMessage(e)),
+  });
+  const ids = result?.messages.map((m) => m.id) ?? [];
+  const sms = useQuery({
+    queryKey: ['tracking-sms', ...ids],
+    enabled: ids.length > 0,
+    queryFn: () =>
+      api.get<{ messages: { id: string; state: SmsState }[] }>(`/tracking/sms?${ids.map((i) => `id=${encodeURIComponent(i)}`).join('&')}`),
+    refetchInterval: (q) => (q.state.data?.messages.every((m) => SMS_DONE.has(m.state)) ? false : 3000),
+  });
+  const stateOf = (id: string) => sms.data?.messages.find((m) => m.id === id)?.state ?? 'Pending';
+  const lastUpdate = bus.tracker?.last_update ? Date.parse(bus.tracker.last_update) : 0;
+  const connected = Boolean(result && bus.tracker?.status === 'online' && lastUpdate >= Date.parse(result.sent_at));
+  const failed = ids.some((i) => stateOf(i) === 'Failed');
+  const slow = Boolean(result && !connected && now - Date.parse(result.sent_at) > SETUP_SLOW_MS);
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()} title={tr.setupTitle(bus.bus_number)}>
+      <div className="space-y-4" data-testid="setup-dialog">
+        {!bus.tracker_sim ? (
+          <div className="space-y-3">
+            <p className="text-sm">{tr.setupNoSim}</p>
+            <Button asChild variant="secondary" className="w-full sm:w-auto">
+              <Link to="/admin/buses">{tr.goBuses}</Link>
+            </Button>
+          </div>
+        ) : (
+          <>
+            <p className="text-sm">{tr.setupIntro(formatPhoneDisplay(bus.tracker_sim))}</p>
+            {!result ? <p className="text-sm text-muted">{tr.setupBefore}</p> : null}
+            {result ? (
+              <ul className="divide-y divide-border rounded-xl border border-border text-sm" data-testid="setup-sms">
+                {result.messages.map((m) => {
+                  const st = stateOf(m.id);
+                  return (
+                    <li key={m.id} className="flex items-center justify-between gap-2 px-3 py-2">
+                      <span className="font-semibold">{tr.setupSms[m.kind]}</span>
+                      <span className={cn('font-semibold', st === 'Failed' ? 'text-danger' : st === 'Delivered' ? 'text-success' : 'text-muted')}>
+                        {tr.smsState[st] ?? st}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : null}
+            {result && !failed ? (
+              connected ? (
+                <div className="space-y-1 rounded-xl bg-success/10 px-3 py-2 text-sm" data-testid="setup-connected">
+                  <p className="flex items-center gap-2 font-bold text-success">
+                    <CheckCircle2 className="h-4 w-4" aria-hidden />
+                    {tr.setupConnected}
+                  </p>
+                  <p>{tr.setupConnectedHint}</p>
+                </div>
+              ) : (
+                <p className="flex items-center gap-2 text-sm text-muted">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden />
+                  {slow ? tr.setupSlow : tr.setupWaiting}
+                </p>
+              )
+            ) : null}
+          </>
+        )}
+        <div className="grid grid-cols-2 gap-3 sm:flex sm:justify-end">
+          <Button onClick={onClose} className={cn(!bus.tracker_sim && 'col-span-2')}>
+            {t.common.close}
+          </Button>
+          {bus.tracker_sim && !connected ? (
+            <Button variant="secondary" disabled={send.isPending} onClick={() => send.mutate()} data-testid="setup-send">
+              {send.isPending ? t.common.saving : result ? tr.setupResend : tr.setupSend}
+            </Button>
+          ) : null}
         </div>
       </div>
     </Dialog>

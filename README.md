@@ -62,6 +62,8 @@ Logins are `login code + password`; the app turns the code into the synthetic em
 | `VITE_STUDENT_EMAIL_DOMAIN` | – | must equal `SUPABASE_STUDENT_EMAIL_DOMAIN` |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | push | web push; push is disabled (in-app bell still works) when empty |
 | `TRACCAR_URL` / `TRACCAR_USER` / `TRACCAR_PASSWORD` | tracking | Traccar GPS server and an **administrator** account on it; «تتبع الباصات» shows «التتبع غير مفعّل» when the URL is empty |
+| `SMS_GATEWAY_URL` / `SMS_GATEWAY_USER` / `SMS_GATEWAY_PASSWORD` | tracking | SMS Gate (Android phone app, cloud mode) that texts a new tracker its settings; the user and password are shown in the app. Empty user = «إعداد القطعة» answers that setup by SMS is off |
+| `TRACKER_SETUP_HOST` / `TRACKER_SETUP_PORT` / `TRACKER_SETUP_APN` / `TRACKER_DEVICE_PASSWORD` | tracking | What a new tracker is told: Traccar's public IP and H02 port (5013), the SIM's APN (`net.syriatel.com`) and the tracker's SMS password (`123456`) |
 | `VITE_VAPID_PUBLIC_KEY` | push | same public key, for the browser |
 | `BOOTSTRAP_ADMIN_CODE` / `BOOTSTRAP_ADMIN_PASSWORD` | once | first admin (step 1.8) |
 | `DISABLE_CRON` | – | `true` to disable the scheduler (e.g. a second replica) |

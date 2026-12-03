@@ -18,11 +18,15 @@ const fake = {
   nextId: 100,
 };
 let traccar: Server;
+/** SMS Gate stand-in: the texts the platform asked the phone gateway to send. */
+let smsGate: Server;
+const texts: { to: string[]; text: string; auth: string | undefined }[] = [];
 let app: FastifyInstance;
 let fx: Fixture;
 let adminToken: string;
 let supervisorToken: string;
 const IMEI = `8672${String(Date.now()).slice(-11)}`;
+const SIM = `+9639${String(Date.now()).slice(-8)}`;
 
 /** Live feed sockets the API opened (Traccar's /api/socket stand-in). */
 const sockets: (SocketLike & { url: string; cookie: string; push: (m: unknown) => void })[] = [];
@@ -124,7 +128,40 @@ beforeAll(async () => {
   });
   await new Promise<void>((resolve) => traccar.listen(0, '127.0.0.1', resolve));
   const port = (traccar.address() as AddressInfo).port;
-  app = (await buildApp({ ...cfg, TRACCAR_URL: `http://127.0.0.1:${port}`, TRACCAR_USER: 'u', TRACCAR_PASSWORD: 'p' }, { logger: false, trackingSocket: socketFactory })).app;
+  smsGate = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url === '/3rdparty/v1/messages') {
+        const b = JSON.parse(raw);
+        texts.push({ to: b.phoneNumbers, text: b.textMessage.text, auth: req.headers.authorization });
+        return json(res, 202, { id: `sms-${texts.length}`, state: 'Pending' });
+      }
+      if (req.method === 'GET' && req.url?.startsWith('/3rdparty/v1/messages/'))
+        return json(res, 200, { id: req.url.split('/').at(-1), state: 'Delivered', states: {} });
+      return json(res, 404);
+    });
+  });
+  await new Promise<void>((resolve) => smsGate.listen(0, '127.0.0.1', resolve));
+  const smsPort = (smsGate.address() as AddressInfo).port;
+  app = (
+    await buildApp(
+      {
+        ...cfg,
+        TRACCAR_URL: `http://127.0.0.1:${port}`,
+        TRACCAR_USER: 'u',
+        TRACCAR_PASSWORD: 'p',
+        SMS_GATEWAY_URL: `http://127.0.0.1:${smsPort}/3rdparty/v1`,
+        SMS_GATEWAY_USER: 'gw',
+        SMS_GATEWAY_PASSWORD: 'gwpass',
+        TRACKER_SETUP_HOST: '203.0.113.7',
+        TRACKER_SETUP_PORT: 5013,
+        TRACKER_SETUP_APN: 'net.syriatel.com',
+        TRACKER_DEVICE_PASSWORD: '123456',
+      },
+      { logger: false, trackingSocket: socketFactory },
+    )
+  ).app;
   fx = await createUniversity();
   adminToken = await accessToken((await createStaff(fx, 'admin')).client);
   supervisorToken = await accessToken((await createStaff(fx, 'university_supervisor')).client);
@@ -133,6 +170,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await app?.close();
   await new Promise<void>((resolve) => traccar.close(() => resolve()));
+  await new Promise<void>((resolve) => smsGate.close(() => resolve()));
   if (fx) await destroyUniversity(fx);
   await closeDb();
 });
@@ -278,6 +316,40 @@ describe('bus tracking', () => {
     expect(events[2]!.data).toEqual({ up: true });
     expect(events[3]!.data).toMatchObject({ bus_id: busId, position: { lat: 36.3, lng: 37.2, speed_kmh: 19, ignition: true } });
     expect(events[4]!.data).toMatchObject({ bus_id: busId, status: 'offline' });
+  });
+
+  it('texts a new tracker its APN and our server, then reports where the texts are', async () => {
+    const noSim = await app.inject({ method: 'POST', url: `/api/tracking/buses/${busId}/setup`, headers: auth(adminToken) });
+    expect(noSim.statusCode).toBe(400);
+    expect(noSim.json().code).toBe('NO_TRACKER_SIM');
+
+    expect((await service.from('buses').update({ tracker_sim: '0933111222' }).eq('id', busId)).error).not.toBeNull(); // stored as +963…
+    await service.from('buses').update({ tracker_sim: SIM }).eq('id', busId);
+    const denied = await app.inject({ method: 'POST', url: `/api/tracking/buses/${busId}/setup`, headers: auth(supervisorToken) });
+    expect(denied.statusCode).toBe(403);
+    expect(texts).toHaveLength(0);
+
+    const res = await app.inject({ method: 'POST', url: `/api/tracking/buses/${busId}/setup`, headers: auth(adminToken) });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().messages).toEqual([
+      { id: 'sms-1', kind: 'apn' },
+      { id: 'sms-2', kind: 'server' },
+    ]);
+    expect(texts.map((t) => [t.to, t.text])).toEqual([
+      [[SIM], '#apn#123456#net.syriatel.com#'],
+      [[SIM], '#IP#123456#203.0.113.7#5013#'],
+    ]);
+    expect(texts[0]?.auth).toBe(`Basic ${Buffer.from('gw:gwpass').toString('base64')}`);
+
+    const state = (await app.inject({ method: 'GET', url: '/api/tracking/sms?id=sms-1&id=sms-2', headers: auth(adminToken) })).json();
+    expect(state.messages).toEqual([
+      { id: 'sms-1', state: 'Delivered' },
+      { id: 'sms-2', state: 'Delivered' },
+    ]);
+
+    const { data: audit } = await service.from('audit_log').select('after').eq('entity_id', busId).eq('action', 'tracker_setup');
+    expect(audit?.[0]?.after).toMatchObject({ tracker_sim: SIM });
+    expect(JSON.stringify(audit?.[0]?.after)).not.toContain('123456'); // the tracker password is not kept
   });
 
   it('accepts a 5 second report interval and refuses shorter', async () => {

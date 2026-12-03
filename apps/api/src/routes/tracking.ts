@@ -14,6 +14,7 @@ import {
   type TraccarPosition,
 } from '../services/traccar.js';
 import { nodeSocket, TraccarLive, type LiveMessage, type SocketFactory } from '../services/traccar-live.js';
+import { createSmsGateway, SmsGatewayError, trackerSetupTexts, type SmsGateway } from '../services/sms-gateway.js';
 
 /** Commands the platform may send. Engine stop/resume and raw text are left out on purpose (owner's decision). */
 export const ALLOWED_COMMANDS = ['positionPeriodic', 'alarmArm', 'alarmDisarm'] as const;
@@ -40,6 +41,7 @@ type BusRow = {
   plate_number: string;
   is_active: boolean;
   tracker_imei: string | null;
+  tracker_sim: string | null;
   speed_limit_kmh: number | null;
 };
 
@@ -84,6 +86,10 @@ export async function trackingRoutes(app: FastifyInstance, ctx: AppContext & { t
     if (!cfg.TRACCAR_URL || !cfg.TRACCAR_USER) throw new ApiError(503, 'TRACKING_OFF');
     return createTraccarClient({ url: cfg.TRACCAR_URL, user: cfg.TRACCAR_USER, password: cfg.TRACCAR_PASSWORD });
   };
+  const sms = (): SmsGateway => {
+    if (!cfg.SMS_GATEWAY_USER || !cfg.TRACKER_SETUP_HOST) throw new ApiError(503, 'SMS_SETUP_OFF');
+    return createSmsGateway({ url: cfg.SMS_GATEWAY_URL, user: cfg.SMS_GATEWAY_USER, password: cfg.SMS_GATEWAY_PASSWORD });
+  };
   const live = new TraccarLive(client, ctx.trackingSocket ?? nodeSocket, (msg) => app.log.warn(msg));
   app.addHook('onClose', async () => live.stop());
 
@@ -93,7 +99,7 @@ export async function trackingRoutes(app: FastifyInstance, ctx: AppContext & { t
   const universityBuses = async (universityId: string): Promise<BusRow[]> => {
     const { data, error } = await db
       .from('buses')
-      .select('id, university_id, bus_number, plate_number, is_active, tracker_imei, speed_limit_kmh')
+      .select('id, university_id, bus_number, plate_number, is_active, tracker_imei, tracker_sim, speed_limit_kmh')
       .eq('university_id', universityId)
       .order('bus_number');
     if (error) throw new ApiError(500, 'INTERNAL');
@@ -103,7 +109,7 @@ export async function trackingRoutes(app: FastifyInstance, ctx: AppContext & { t
   const oneBus = async (id: string): Promise<BusRow> => {
     const { data, error } = await db
       .from('buses')
-      .select('id, university_id, bus_number, plate_number, is_active, tracker_imei, speed_limit_kmh')
+      .select('id, university_id, bus_number, plate_number, is_active, tracker_imei, tracker_sim, speed_limit_kmh')
       .eq('id', id)
       .maybeSingle();
     if (error) throw new ApiError(500, 'INTERNAL');
@@ -185,6 +191,7 @@ export async function trackingRoutes(app: FastifyInstance, ctx: AppContext & { t
             plate_number: bus.plate_number,
             is_active: bus.is_active,
             tracker_imei: bus.tracker_imei,
+            tracker_sim: bus.tracker_sim,
             speed_limit_kmh: bus.speed_limit_kmh,
             tracker: d
               ? {
@@ -348,6 +355,64 @@ export async function trackingRoutes(app: FastifyInstance, ctx: AppContext & { t
       ip: clientIp(request),
     });
     return { ok: true, queued };
+  });
+
+  /**
+   * Sets up a new tracker by SMS: the phone gateway texts the tracker's SIM the APN and our server
+   * address. The tracker's Traccar device is created first so it is known the moment it connects.
+   */
+  app.post('/api/tracking/buses/:id/setup', { preHandler: admin }, async (request) => {
+    const auth = authOf(request);
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const bus = await oneBus(id);
+    if (!bus.tracker_imei) throw badRequest('NO_TRACKER');
+    if (!bus.tracker_sim) throw badRequest('NO_TRACKER_SIM');
+    const gateway = sms();
+    try {
+      await syncDevices(client(), bus.university_id, [bus]);
+    } catch (e) {
+      throw trackingError(e);
+    }
+    const texts = trackerSetupTexts({
+      password: cfg.TRACKER_DEVICE_PASSWORD,
+      apn: cfg.TRACKER_SETUP_APN,
+      host: cfg.TRACKER_SETUP_HOST,
+      port: cfg.TRACKER_SETUP_PORT,
+    });
+    const sentAt = new Date().toISOString();
+    const messages: { id: string; kind: 'apn' | 'server' }[] = [];
+    try {
+      for (const t of texts) messages.push({ id: (await gateway.send(bus.tracker_sim, t.text)).id, kind: t.kind });
+    } catch (e) {
+      if (e instanceof SmsGatewayError) throw new ApiError(502, 'SMS_GATEWAY_UNREACHABLE');
+      throw e;
+    }
+    await writeAudit(db, {
+      actor: auth.profile.id,
+      universityId: bus.university_id,
+      action: 'tracker_setup',
+      entity: 'bus',
+      entityId: bus.id,
+      // the texts carry the tracker's password, so only what was sent is kept
+      after: { tracker_sim: bus.tracker_sim, messages },
+      ip: clientIp(request),
+    });
+    return { sent_at: sentAt, messages };
+  });
+
+  /** Where the setup texts are: Pending, Processed, Sent, Delivered or Failed. */
+  app.get('/api/tracking/sms', { preHandler: admin }, async (request) => {
+    const q = z
+      .object({ id: z.union([z.string().min(1).max(64), z.array(z.string().min(1).max(64)).min(1).max(4)]) })
+      .parse(request.query);
+    const ids = Array.isArray(q.id) ? q.id : [q.id];
+    const gateway = sms();
+    try {
+      return { messages: await Promise.all(ids.map((i) => gateway.status(i))) };
+    } catch (e) {
+      if (e instanceof SmsGatewayError) throw new ApiError(502, 'SMS_GATEWAY_UNREACHABLE');
+      throw e;
+    }
   });
 
   /** Speed limit of one bus: saved on the bus and pushed to its tracker (Traccar raises the overspeed alert). */

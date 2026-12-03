@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bus, ChevronDown, Pencil, Plus, Satellite, Trash2 } from 'lucide-react';
 import { useId, useState, type FormEvent } from 'react';
-import { damascusDate, formatTime } from '@somar/shared';
+import { damascusDate, formatPhoneDisplay, formatTime, normalizePhone } from '@somar/shared';
 import { DirectionBadge } from '@/components/common';
 import { ConfirmDialog, Dialog, useToast } from '@/components/ui/overlay';
 import { Badge, Button, Card, Field, Input, Switch } from '@/components/ui/primitives';
@@ -53,9 +53,13 @@ function BusesBody({ universityId }: { universityId: string }) {
     queryKey: ['bus-trackers', universityId],
     queryFn: async () =>
       new Map(
-        (unwrap(await supabase.from('buses').select('id, tracker_imei').eq('university_id', universityId)) as { id: string; tracker_imei: string | null }[]).map(
-          (r) => [r.id, r.tracker_imei],
-        ),
+        (
+          unwrap(await supabase.from('buses').select('id, tracker_imei, tracker_sim').eq('university_id', universityId)) as {
+            id: string;
+            tracker_imei: string | null;
+            tracker_sim: string | null;
+          }[]
+        ).map((r) => [r.id, { imei: r.tracker_imei, sim: r.tracker_sim }]),
       ),
   });
   const refresh = () => {
@@ -105,7 +109,7 @@ function BusesBody({ universityId }: { universityId: string }) {
               <li key={bus.bus_id}>
                 <BusCard
                   bus={bus}
-                  tracked={Boolean(trackers.data?.get(bus.bus_id))}
+                  tracked={Boolean(trackers.data?.get(bus.bus_id)?.imei)}
                   date={date}
                   onToggle={(active) => toggle.mutate({ id: bus.bus_id, active })}
                   onEdit={() => setEditing(bus)}
@@ -120,7 +124,7 @@ function BusesBody({ universityId }: { universityId: string }) {
         <BusDialog
           universityId={universityId}
           bus={editing === 'new' ? null : editing}
-          trackerImei={editing === 'new' ? null : (trackers.data?.get(editing.bus_id) ?? null)}
+          tracker={editing === 'new' ? null : (trackers.data?.get(editing.bus_id) ?? null)}
           onClose={() => setEditing(null)}
           onSaved={refresh}
         />
@@ -266,13 +270,13 @@ function RiderList({ busId, date }: { busId: string; date: string }) {
 function BusDialog({
   universityId,
   bus,
-  trackerImei,
+  tracker,
   onClose,
   onSaved,
 }: {
   universityId: string;
   bus: BusStat | null;
-  trackerImei: string | null;
+  tracker: { imei: string | null; sim: string | null } | null;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -283,11 +287,14 @@ function BusDialog({
     plate_number: bus?.plate_number ?? '',
     seats: bus ? String(bus.seats) : '',
     is_active: bus?.is_active ?? true,
-    tracker_imei: trackerImei ?? '',
+    tracker_imei: tracker?.imei ?? '',
+    tracker_sim: formatPhoneDisplay(tracker?.sim),
   });
-  const ids = { number: useId(), plate: useId(), seats: useId(), imei: useId() };
+  const ids = { number: useId(), plate: useId(), seats: useId(), imei: useId(), sim: useId() };
   const imei = form.tracker_imei.replace(/\s+/g, '');
   const imeiValid = imei === '' || /^[0-9]{10,20}$/.test(imei);
+  const sim = form.tracker_sim.trim() ? normalizePhone(form.tracker_sim) : null;
+  const simValid = sim === null || sim.ok;
   const seats = Number(form.seats);
   const valid =
     form.bus_number.trim().length > 0 &&
@@ -297,7 +304,8 @@ function BusDialog({
     Number.isInteger(seats) &&
     seats >= 1 &&
     seats <= 200 &&
-    imeiValid;
+    imeiValid &&
+    simValid;
   const save = useMutation({
     mutationFn: async () => {
       const row = {
@@ -307,6 +315,7 @@ function BusDialog({
         seats,
         is_active: form.is_active,
         tracker_imei: imei || null,
+        tracker_sim: sim?.ok ? sim.value : null,
       };
       if (bus) unwrap(await supabase.from('buses').update(row).eq('id', bus.bus_id));
       else unwrap(await supabase.from('buses').insert(row));
@@ -371,6 +380,19 @@ function BusDialog({
             maxLength={24}
             onChange={(e) => setForm({ ...form, tracker_imei: e.target.value })}
             data-testid="bus-imei"
+          />
+        </Field>
+        <Field label={b.trackerSim} htmlFor={ids.sim} hint={b.trackerSimHint} error={simValid ? undefined : b.trackerSimInvalid}>
+          <Input
+            id={ids.sim}
+            dir="ltr"
+            type="tel"
+            inputMode="tel"
+            className="font-mono"
+            value={form.tracker_sim}
+            maxLength={20}
+            onChange={(e) => setForm({ ...form, tracker_sim: e.target.value })}
+            data-testid="bus-sim"
           />
         </Field>
         <label className="flex items-center justify-between gap-3">

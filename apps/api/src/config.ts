@@ -34,6 +34,15 @@ const envSchema = z.object({
   TRACCAR_URL: z.string().default(''),
   TRACCAR_USER: z.string().default(''),
   TRACCAR_PASSWORD: z.string().default(''),
+  /** SMS Gate (Android phone gateway) that texts new trackers their settings; empty user = setup by SMS is off. */
+  SMS_GATEWAY_URL: z.string().default('https://api.sms-gate.app/3rdparty/v1'),
+  SMS_GATEWAY_USER: z.string().default(''),
+  SMS_GATEWAY_PASSWORD: z.string().default(''),
+  /** What a new tracker is told: the public address and port of Traccar's H02 listener, the SIM's APN and the tracker's password. */
+  TRACKER_SETUP_HOST: z.string().default(''),
+  TRACKER_SETUP_PORT: z.coerce.number().int().min(1).max(65535).default(5013),
+  TRACKER_SETUP_APN: z.string().default('net.syriatel.com'),
+  TRACKER_DEVICE_PASSWORD: z.string().default('123456'),
 });
 
 export type Config = z.infer<typeof envSchema> & { version: string };
