@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type * as Leaflet from 'leaflet';
-import { Bell, Bus, Crosshair, MapPinPlus, Settings2, Trash2 } from 'lucide-react';
+import { Bell, Bus, Crosshair, MapPinPlus, Radio, Settings2, Trash2 } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { formatDateTime, formatTime } from '@somar/shared';
@@ -10,6 +10,7 @@ import { EmptyState, PageHeader, QueryState } from '@/components/ui/states';
 import { t } from '@/i18n/ar';
 import { api, ApiClientError } from '@/lib/api';
 import { errorMessage } from '@/lib/errors';
+import { readStream, type StreamEvent } from '@/lib/stream';
 import { cn } from '@/lib/utils';
 import { WithUniversity } from './common';
 
@@ -55,8 +56,12 @@ type BusState = 'moving' | 'stopped' | 'offline' | 'stale' | 'noFix';
 
 /** A position older than this is shown as old: the bus is not where the map says any more. */
 const STALE_MS = 10 * 60_000;
+/** Without the live feed the page polls; with it, a slow poll only keeps devices in step. */
 const POLL_MS = 10_000;
-const INTERVALS = [10, 15, 20, 30, 60, 120, 300];
+const LIVE_POLL_MS = 60_000;
+/** A marker glides to its new position instead of jumping. */
+const GLIDE_MS = 1200;
+const INTERVALS = [5, 10, 15, 20, 30, 60, 120, 300];
 const COLORS: Record<BusState, string> = {
   moving: '#12805C',
   stopped: '#2B2F36',
@@ -81,15 +86,87 @@ export default function TrackingPage() {
   return <WithUniversity>{(universityId) => <TrackingBody universityId={universityId} />}</WithUniversity>;
 }
 
+/** A clock for "x minutes ago" and the stale check, ticking every few seconds. */
+function useNow(stepMs = 5000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), stepMs);
+    return () => clearInterval(id);
+  }, [stepMs]);
+  return now;
+}
+
+/**
+ * Keeps the tracking data live: positions, online state and new alerts arrive from the API's event
+ * stream and are merged into the cached page data. Reconnects with backoff.
+ */
+function useLiveTracking(universityId: string, enabled: boolean): boolean {
+  const qc = useQueryClient();
+  const [live, setLive] = useState(false);
+  useEffect(() => {
+    if (!enabled) return;
+    let stopped = false;
+    let ctrl: AbortController | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let backoff = 1000;
+    const key = ['tracking', universityId];
+    const patch = (busId: string, fn: (b: TrackedBus) => TrackedBus) =>
+      qc.setQueryData<TrackingData>(key, (old) => (old ? { ...old, buses: old.buses.map((b) => (b.id === busId && b.tracker ? fn(b) : b)) } : old));
+    const onEvent = ({ event, data }: StreamEvent) => {
+      if (event === 'ready') {
+        backoff = 1000;
+      } else if (event === 'feed') {
+        setLive((data as { up: boolean }).up);
+      } else if (event === 'position') {
+        const { bus_id, position } = data as { bus_id: string; position: Position | null };
+        if (!position) return;
+        patch(bus_id, (b) => {
+          const prev = b.tracker?.position;
+          if (prev && prev.fix_time > position.fix_time) return b; // an older point from the tracker's memory
+          return { ...b, tracker: { ...b.tracker!, position, last_update: position.server_time } };
+        });
+      } else if (event === 'device') {
+        const { bus_id, status, last_update } = data as { bus_id: string; status: string; last_update: string | null };
+        patch(bus_id, (b) => ({ ...b, tracker: { ...b.tracker!, status, last_update } }));
+      } else if (event === 'alert') {
+        void qc.invalidateQueries({ queryKey: ['tracking-events', universityId] });
+      }
+    };
+    const connect = () => {
+      ctrl = new AbortController();
+      readStream(`/tracking/stream?university_id=${universityId}`, onEvent, ctrl.signal)
+        .catch(() => undefined)
+        .finally(() => {
+          setLive(false);
+          if (stopped) return;
+          timer = setTimeout(connect, backoff);
+          backoff = Math.min(backoff * 2, 30_000);
+        });
+    };
+    connect();
+    return () => {
+      stopped = true;
+      ctrl?.abort();
+      if (timer) clearTimeout(timer);
+    };
+  }, [universityId, enabled, qc]);
+  return live;
+}
+
 function TrackingBody({ universityId }: { universityId: string }) {
   const tr = t.admin.tracking;
+  const [streamOn, setStreamOn] = useState(false);
+  const live = useLiveTracking(universityId, streamOn);
   const query = useQuery({
     queryKey: ['tracking', universityId],
     queryFn: () => api.get<TrackingData>(`/tracking?university_id=${universityId}`),
-    refetchInterval: POLL_MS,
+    refetchInterval: live ? LIVE_POLL_MS : POLL_MS,
     refetchIntervalInBackground: false,
     retry: (count, e) => !(e instanceof ApiClientError && e.code === 'TRACKING_OFF') && count < 2,
   });
+
+  const hasTrackers = Boolean(query.data?.buses.some((b) => b.tracker_imei));
+  useEffect(() => setStreamOn(hasTrackers), [hasTrackers]);
 
   if (query.error instanceof ApiClientError && query.error.code === 'TRACKING_OFF') {
     return (
@@ -102,7 +179,18 @@ function TrackingBody({ universityId }: { universityId: string }) {
 
   return (
     <div className="space-y-4">
-      <PageHeader title={tr.title} subtitle={tr.intro} />
+      <PageHeader
+        title={tr.title}
+        subtitle={tr.intro}
+        actions={
+          hasTrackers ? (
+            <Badge tone={live ? 'success' : 'warning'} data-testid="track-live">
+              <Radio className={cn('h-4 w-4', live && 'animate-pulse')} aria-hidden />
+              {live ? tr.live : tr.reconnecting}
+            </Badge>
+          ) : null
+        }
+      />
       <QueryState
         query={query}
         empty={(data) =>
@@ -134,7 +222,7 @@ function Tracking({ universityId, data }: { universityId: string; data: Tracking
   const [picking, setPicking] = useState(false);
   const [draft, setDraft] = useState<{ lat: number; lng: number } | null>(null);
   const shown = tracked.filter((b) => !hidden.has(b.id));
-  const now = new Date(data.server_time).getTime();
+  const now = useNow();
 
   const toggle = (id: string) =>
     setHidden((prev) => {
@@ -224,6 +312,31 @@ function Tracking({ universityId, data }: { universityId: string; data: Tracking
   );
 }
 
+const glides = new WeakMap<Leaflet.Marker, number>();
+
+/** Moves a marker smoothly to a new point (a jump when it is far, e.g. after a long gap). */
+function glide(marker: Leaflet.Marker, to: [number, number]) {
+  const from = marker.getLatLng();
+  const dLat = to[0] - from.lat;
+  const dLng = to[1] - from.lng;
+  if (Math.abs(dLat) < 1e-7 && Math.abs(dLng) < 1e-7) return;
+  const running = glides.get(marker);
+  if (running) cancelAnimationFrame(running);
+  if (Math.abs(dLat) > 0.05 || Math.abs(dLng) > 0.05 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    marker.setLatLng(to);
+    return;
+  }
+  const start = performance.now();
+  const step = (t: number) => {
+    const k = Math.min(1, (t - start) / GLIDE_MS);
+    const e = k < 0.5 ? 2 * k * k : 1 - (-2 * k + 2) ** 2 / 2;
+    marker.setLatLng([from.lat + dLat * e, from.lng + dLng * e]);
+    if (k < 1) glides.set(marker, requestAnimationFrame(step));
+    else glides.delete(marker);
+  };
+  glides.set(marker, requestAnimationFrame(step));
+}
+
 function TrackingMap({
   buses,
   zones,
@@ -247,6 +360,7 @@ function TrackingMap({
   const busLayer = useRef<Leaflet.LayerGroup | null>(null);
   const zoneLayer = useRef<Leaflet.LayerGroup | null>(null);
   const markers = useRef(new Map<string, Leaflet.Marker>());
+  const icons = useRef(new Map<string, string>());
   const fitted = useRef(false);
   const pickRef = useRef({ picking, onPick });
   pickRef.current = { picking, onPick };
@@ -279,12 +393,12 @@ function TrackingMap({
     const L = lib.current;
     const layer = busLayer.current;
     if (!ready || !L || !layer || !map.current) return;
-    layer.clearLayers();
-    markers.current.clear();
+    const seen = new Set<string>();
     const points: [number, number][] = [];
     for (const bus of buses) {
       const p = bus.tracker?.position;
       if (!p) continue;
+      seen.add(bus.id);
       const state = busState(bus, now);
       const color = COLORS[state];
       const sos = p.alarm === 'sos';
@@ -292,19 +406,32 @@ function TrackingMap({
         state === 'moving'
           ? `<span style="display:inline-block;transform:rotate(${p.course}deg);margin-inline-start:4px">&#x25B2;</span>`
           : '';
-      const icon = L.divIcon({
-        className: 'bus-marker',
-        html: `<span style="display:inline-flex;align-items:center;white-space:nowrap;padding:4px 10px;border-radius:9999px;background:${color};color:#fff;font:700 13px/1 system-ui,sans-serif;border:2px solid ${sos ? '#B0121D' : '#fff'};box-shadow:0 1px 5px rgba(0,0,0,.4);transform:translate(-50%,-50%)">&#x1F68C; ${escapeHtml(bus.bus_number)}${arrow}</span>`,
-        iconSize: [0, 0],
-      });
-      const marker = L.marker([p.lat, p.lng], { icon, title: bus.bus_number })
-        .bindPopup(
-          `<div dir="rtl" style="text-align:right"><b>${escapeHtml(bus.bus_number)}</b> · ${escapeHtml(bus.plate_number)}<br/>` +
-            `${escapeHtml(t.admin.tracking.speed)}: ${p.speed_kmh} · ${escapeHtml(formatTime(p.fix_time))}</div>`,
-        )
-        .addTo(layer);
-      markers.current.set(bus.id, marker);
+      const html = `<span style="display:inline-flex;align-items:center;white-space:nowrap;padding:4px 10px;border-radius:9999px;background:${color};color:#fff;font:700 13px/1 system-ui,sans-serif;border:2px solid ${sos ? '#B0121D' : '#fff'};box-shadow:0 1px 5px rgba(0,0,0,.4);transform:translate(-50%,-50%)">&#x1F68C; ${escapeHtml(bus.bus_number)}${arrow}</span>`;
+      const popup =
+        `<div dir="rtl" style="text-align:right"><b>${escapeHtml(bus.bus_number)}</b> · ${escapeHtml(bus.plate_number)}<br/>` +
+        `${escapeHtml(t.admin.tracking.speed)}: ${p.speed_kmh} · ${escapeHtml(formatTime(p.fix_time))}</div>`;
+      const existing = markers.current.get(bus.id);
+      if (existing) {
+        if (icons.current.get(bus.id) !== html) {
+          existing.setIcon(L.divIcon({ className: 'bus-marker', html, iconSize: [0, 0] }));
+          icons.current.set(bus.id, html);
+        }
+        existing.setPopupContent(popup);
+        glide(existing, [p.lat, p.lng]);
+      } else {
+        const marker = L.marker([p.lat, p.lng], { icon: L.divIcon({ className: 'bus-marker', html, iconSize: [0, 0] }), title: bus.bus_number })
+          .bindPopup(popup)
+          .addTo(layer);
+        markers.current.set(bus.id, marker);
+        icons.current.set(bus.id, html);
+      }
       points.push([p.lat, p.lng]);
+    }
+    for (const [id, marker] of markers.current) {
+      if (seen.has(id)) continue;
+      layer.removeLayer(marker);
+      markers.current.delete(id);
+      icons.current.delete(id);
     }
     if (!fitted.current && points.length) {
       fitted.current = true;

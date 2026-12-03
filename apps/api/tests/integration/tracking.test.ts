@@ -1,8 +1,9 @@
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../src/app.js';
+import type { SocketLike } from '../../src/services/traccar-live.js';
 import { accessToken, cfg, closeDb, createBus, createStaff, createUniversity, destroyUniversity, service, type Fixture } from './helpers.js';
 
 /** An in-memory stand-in for the Traccar REST API (only what the platform calls). */
@@ -12,6 +13,7 @@ const fake = {
   devices: [] as Device[],
   geofences: [] as Geofence[],
   links: [] as { deviceId: number; geofenceId: number }[],
+  userLinks: new Set<number>(),
   commands: [] as { deviceId: number; type: string; attributes: Record<string, unknown> }[],
   nextId: 100,
 };
@@ -22,6 +24,25 @@ let adminToken: string;
 let supervisorToken: string;
 const IMEI = `8672${String(Date.now()).slice(-11)}`;
 
+/** Live feed sockets the API opened (Traccar's /api/socket stand-in). */
+const sockets: (SocketLike & { url: string; cookie: string; push: (m: unknown) => void })[] = [];
+const socketFactory = (url: string, cookie: string) => {
+  const s = {
+    url,
+    cookie,
+    onopen: null,
+    onmessage: null,
+    onclose: null,
+    onerror: null,
+    close: () => undefined,
+    push(m: unknown) {
+      this.onmessage?.({ data: JSON.stringify(m) });
+    },
+  } as (typeof sockets)[number];
+  sockets.push(s);
+  return s;
+};
+
 const json = (res: ServerResponse, status: number, body?: unknown) =>
   res.writeHead(status, { 'content-type': 'application/json' }).end(body === undefined ? '' : JSON.stringify(body));
 
@@ -31,9 +52,15 @@ beforeAll(async () => {
     req.on('data', (c) => (raw += c));
     req.on('end', () => {
       const url = new URL(req.url ?? '/', 'http://x');
-      const body = raw ? JSON.parse(raw) : undefined;
+      const body = raw && req.headers['content-type']?.includes('json') ? JSON.parse(raw) : undefined;
       const path = url.pathname;
-      if (req.method === 'GET' && path === '/api/devices') return json(res, 200, fake.devices);
+      if (req.method === 'GET' && path === '/api/devices')
+        return json(res, 200, url.searchParams.get('all') === 'true' ? fake.devices : fake.devices.filter((d) => fake.userLinks.has(d.id)));
+      if (req.method === 'GET' && path === '/api/users') return json(res, 200, [{ id: 1, email: 'owner@x' }, { id: 2, email: 'U' }]);
+      if (req.method === 'POST' && path === '/api/session') {
+        res.setHeader('set-cookie', 'JSESSIONID=abc; Path=/');
+        return json(res, 200, { id: 2 });
+      }
       if (req.method === 'POST' && path === '/api/devices') {
         const d: Device = { id: fake.nextId++, status: 'online', lastUpdate: '2026-12-03T08:00:00Z', positionId: 0, disabled: false, ...body };
         fake.devices.push(d);
@@ -80,7 +107,8 @@ beforeAll(async () => {
         return json(res, 204);
       }
       if (req.method === 'POST' && path === '/api/permissions') {
-        fake.links.push(body);
+        if (body.userId === 2) fake.userLinks.add(body.deviceId);
+        else fake.links.push(body);
         return json(res, 204);
       }
       if (req.method === 'GET' && path === '/api/reports/events') {
@@ -96,7 +124,7 @@ beforeAll(async () => {
   });
   await new Promise<void>((resolve) => traccar.listen(0, '127.0.0.1', resolve));
   const port = (traccar.address() as AddressInfo).port;
-  app = (await buildApp({ ...cfg, TRACCAR_URL: `http://127.0.0.1:${port}`, TRACCAR_USER: 'u', TRACCAR_PASSWORD: 'p' }, { logger: false })).app;
+  app = (await buildApp({ ...cfg, TRACCAR_URL: `http://127.0.0.1:${port}`, TRACCAR_USER: 'u', TRACCAR_PASSWORD: 'p' }, { logger: false, trackingSocket: socketFactory })).app;
   fx = await createUniversity();
   adminToken = await accessToken((await createStaff(fx, 'admin')).client);
   supervisorToken = await accessToken((await createStaff(fx, 'university_supervisor')).client);
@@ -130,6 +158,7 @@ describe('bus tracking', () => {
     expect(fake.devices).toHaveLength(1);
     expect(fake.devices[0]).toMatchObject({ name: 'GPS-1', uniqueId: IMEI });
     expect(fake.devices[0]?.attributes.speedLimit).toBeCloseTo(60 / 1.852, 2);
+    expect(fake.userLinks.has(fake.devices[0]!.id)).toBe(true); // linked to the platform account for the live feed
 
     // the device now has a position
     fake.devices[0]!.positionId = 7;
@@ -206,5 +235,55 @@ describe('bus tracking', () => {
     expect(events.map((e: { type: string }) => e.type)).toEqual(['deviceOverspeed', 'alarm']);
     expect(events[0]).toMatchObject({ bus_id: busId, bus_number: 'GPS-1', speed_kmh: 100 });
     expect(events[1]).toMatchObject({ alarm: 'sos' });
+  });
+
+  it('streams the university buses live and nothing of other trackers', async () => {
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const ctrl = new AbortController();
+    const res = await fetch(`${address}/api/tracking/stream?university_id=${fx.universityId}`, {
+      headers: auth(adminToken),
+      signal: ctrl.signal,
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('text/event-stream');
+    const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let text = '';
+    const readUntil = async (needle: string) => {
+      while (!text.includes(needle)) text += (await reader.read()).value ?? '';
+    };
+    await readUntil('event: ready');
+    await vi.waitFor(() => expect(sockets.at(-1)?.onmessage).toBeTruthy());
+    const socket = sockets.at(-1)!;
+    expect(socket.cookie).toBe('JSESSIONID=abc');
+    socket.onopen?.();
+    await readUntil('"up":true');
+    const deviceId = fake.devices[0]!.id;
+    socket.push({
+      positions: [
+        { id: 9, deviceId: 99999, fixTime: '2026-12-03T09:00:00Z', serverTime: '2026-12-03T09:00:01Z', valid: true, latitude: 1, longitude: 1, speed: 0, course: 0, attributes: {} },
+        { id: 8, deviceId, fixTime: '2026-12-03T09:00:00Z', serverTime: '2026-12-03T09:00:01Z', valid: true, latitude: 36.3, longitude: 37.2, speed: 10, course: 180, attributes: { ignition: true } },
+      ],
+      devices: [{ ...fake.devices[0], status: 'offline' }],
+      events: [{ id: 5, type: 'alarm', deviceId, eventTime: '2026-12-03T09:00:00Z', positionId: 8, geofenceId: 0, attributes: { alarm: 'sos' } }],
+    });
+    await readUntil('event: alert');
+    ctrl.abort();
+    const blocks = text.split('\n\n').filter((b) => b.startsWith('event: '));
+    const events = blocks.map((b) => {
+      const [first, second] = b.split('\n');
+      return { event: first!.slice(7), data: JSON.parse(second!.slice(6)) };
+    });
+    expect(events.map((e) => e.event)).toEqual(['ready', 'feed', 'feed', 'position', 'device', 'alert']);
+    expect(events[1]!.data).toEqual({ up: false });
+    expect(events[2]!.data).toEqual({ up: true });
+    expect(events[3]!.data).toMatchObject({ bus_id: busId, position: { lat: 36.3, lng: 37.2, speed_kmh: 19, ignition: true } });
+    expect(events[4]!.data).toMatchObject({ bus_id: busId, status: 'offline' });
+  });
+
+  it('accepts a 5 second report interval and refuses shorter', async () => {
+    const send = (frequency: number) =>
+      app.inject({ method: 'POST', url: `/api/tracking/buses/${busId}/command`, headers: auth(adminToken), payload: { type: 'positionPeriodic', frequency } });
+    expect((await send(5)).statusCode).toBe(200);
+    expect((await send(4)).statusCode).toBe(400);
   });
 });

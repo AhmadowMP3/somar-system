@@ -13,6 +13,7 @@ import {
   type TraccarDevice,
   type TraccarPosition,
 } from '../services/traccar.js';
+import { nodeSocket, TraccarLive, type LiveMessage, type SocketFactory } from '../services/traccar-live.js';
 
 /** Commands the platform may send. Engine stop/resume and raw text are left out on purpose (owner's decision). */
 export const ALLOWED_COMMANDS = ['positionPeriodic', 'alarmArm', 'alarmDisarm'] as const;
@@ -71,7 +72,11 @@ function trackingError(e: unknown): ApiError {
   throw e;
 }
 
-export async function trackingRoutes(app: FastifyInstance, ctx: AppContext) {
+/** How often a live page re-reads which trackers belong to its university. */
+const STREAM_MAP_REFRESH_MS = 60_000;
+const STREAM_HEARTBEAT_MS = 20_000;
+
+export async function trackingRoutes(app: FastifyInstance, ctx: AppContext & { trackingSocket?: SocketFactory }) {
   const { db, cfg, requireRole } = ctx;
   const admin = requireRole('admin');
 
@@ -79,6 +84,11 @@ export async function trackingRoutes(app: FastifyInstance, ctx: AppContext) {
     if (!cfg.TRACCAR_URL || !cfg.TRACCAR_USER) throw new ApiError(503, 'TRACKING_OFF');
     return createTraccarClient({ url: cfg.TRACCAR_URL, user: cfg.TRACCAR_USER, password: cfg.TRACCAR_PASSWORD });
   };
+  const live = new TraccarLive(client, ctx.trackingSocket ?? nodeSocket, (msg) => app.log.warn(msg));
+  app.addHook('onClose', async () => live.stop());
+
+  /** The platform's own Traccar user id: devices must be linked to it to reach the live feed. */
+  let ownUserId: number | null = null;
 
   const universityBuses = async (universityId: string): Promise<BusRow[]> => {
     const { data, error } = await db
@@ -109,8 +119,9 @@ export async function trackingRoutes(app: FastifyInstance, ctx: AppContext) {
    * speed limit). A device created here is linked to the university's geofences. Only changes are written.
    */
   const syncDevices = async (tc: TraccarClient, universityId: string, buses: BusRow[]) => {
-    const devices = await tc.devices();
+    const [devices, linked] = await Promise.all([tc.devices(), tc.linkedDeviceIds()]);
     const byImei = new Map(devices.map((d) => [d.uniqueId, d]));
+    const linkedIds = new Set(linked);
     const result = new Map<string, TraccarDevice>();
     let geofenceIds: number[] | null = null;
     for (const bus of buses) {
@@ -133,6 +144,11 @@ export async function trackingRoutes(app: FastifyInstance, ctx: AppContext) {
           else attributes.speedLimit = limit;
           device = await tc.updateDevice({ ...device, name: bus.bus_number, attributes });
         }
+      }
+      if (!linkedIds.has(device.id)) {
+        ownUserId ??= await tc.ownUserId();
+        await tc.linkDevice(ownUserId, device.id);
+        linkedIds.add(device.id);
       }
       result.set(bus.id, device);
     }
@@ -185,6 +201,60 @@ export async function trackingRoutes(app: FastifyInstance, ctx: AppContext) {
     } catch (e) {
       throw trackingError(e);
     }
+  });
+
+  /**
+   * Live updates for one university as Server-Sent Events: `position` (a bus moved), `device`
+   * (online/offline) and `alert` (a new event; the page re-reads its alert list). Read with fetch so
+   * the bearer token can be sent.
+   */
+  app.get('/api/tracking/stream', { preHandler: admin }, async (request, reply) => {
+    const { university_id } = z.object({ university_id: z.string().uuid() }).parse(request.query);
+    const tc = client();
+    let busByDevice = new Map<number, string>();
+    const refreshMap = async () => {
+      const buses = (await universityBuses(university_id)).filter((b) => b.tracker_imei);
+      const devices = await syncDevices(tc, university_id, buses);
+      busByDevice = new Map([...devices].map(([busId, d]) => [d.id, busId]));
+    };
+    try {
+      await refreshMap();
+    } catch (e) {
+      throw trackingError(e);
+    }
+
+    reply.hijack();
+    const res = reply.raw;
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    const send = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    send('ready', { at: new Date().toISOString() });
+    send('feed', { up: live.connected });
+    const offStatus = live.onStatus((up) => send('feed', { up }));
+
+    const unsubscribe = live.subscribe((msg: LiveMessage) => {
+      for (const p of msg.positions ?? []) {
+        const busId = busByDevice.get(p.deviceId);
+        if (busId) send('position', { bus_id: busId, position: positionView(p) });
+      }
+      for (const d of msg.devices ?? []) {
+        const busId = busByDevice.get(d.id);
+        if (busId) send('device', { bus_id: busId, status: d.status, last_update: d.lastUpdate });
+      }
+      if ((msg.events ?? []).some((e) => busByDevice.has(e.deviceId) && EVENT_TYPES.has(e.type))) send('alert', {});
+    });
+    const heartbeat = setInterval(() => res.write(': ping\n\n'), STREAM_HEARTBEAT_MS);
+    const remap = setInterval(() => void refreshMap().catch(() => undefined), STREAM_MAP_REFRESH_MS);
+    request.raw.on('close', () => {
+      clearInterval(heartbeat);
+      clearInterval(remap);
+      offStatus();
+      unsubscribe();
+    });
   });
 
   /** Alerts of the university's trackers over the last hours, newest first. */
@@ -251,7 +321,7 @@ export async function trackingRoutes(app: FastifyInstance, ctx: AppContext) {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
     const body = z
       .discriminatedUnion('type', [
-        z.object({ type: z.literal('positionPeriodic'), frequency: z.number().int().min(10).max(3600) }),
+        z.object({ type: z.literal('positionPeriodic'), frequency: z.number().int().min(5).max(3600) }),
         z.object({ type: z.literal('alarmArm') }),
         z.object({ type: z.literal('alarmDisarm') }),
       ])

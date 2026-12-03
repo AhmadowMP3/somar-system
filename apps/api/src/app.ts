@@ -17,11 +17,15 @@ import { staffRoutes } from './routes/staff.js';
 import { staticRoutes } from './routes/static.js';
 import { studentRoutes } from './routes/students.js';
 import { trackingRoutes } from './routes/tracking.js';
+import type { SocketFactory } from './services/traccar-live.js';
 import { createPushService, type PushService } from './services/push.js';
 
 export type BuiltApp = { app: FastifyInstance; ctx: AppContext & { push: PushService } };
 
-export async function buildApp(cfg: Config, opts: { logger?: boolean } = {}): Promise<BuiltApp> {
+export async function buildApp(
+  cfg: Config,
+  opts: { logger?: boolean; trackingSocket?: SocketFactory } = {},
+): Promise<BuiltApp> {
   const app = Fastify({
     logger: opts.logger ?? true,
     trustProxy: true,
@@ -81,7 +85,7 @@ export async function buildApp(cfg: Config, opts: { logger?: boolean } = {}): Pr
     await notificationRoutes(scope, { ...ctx, push });
     await mapRoutes(scope, ctx);
     await feedbackRoutes(scope, ctx);
-    await trackingRoutes(scope, ctx);
+    await trackingRoutes(scope, { ...ctx, trackingSocket: opts.trackingSocket });
   });
   await probeRoutes(app, cfg);
   await staticRoutes(app, cfg);

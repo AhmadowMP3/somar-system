@@ -145,6 +145,50 @@ export function createTraccarClient(opts: TraccarOptions) {
       await call('DELETE', `/api/geofences/${id}`);
     },
 
+    /** The Traccar id of the configured user (looked up by its e-mail). */
+    async ownUserId(): Promise<number> {
+      const users = (await call<{ id: number; email: string }[]>('GET', '/api/users')).data;
+      const me = users.find((u) => u.email.toLowerCase() === opts.user.toLowerCase());
+      if (!me) throw new TraccarError(404, 'traccar user not found');
+      return me.id;
+    },
+
+    /** Devices linked to the configured user: only these reach its live feed. */
+    async linkedDeviceIds(): Promise<number[]> {
+      return (await call<{ id: number }[]>('GET', '/api/devices')).data.map((d) => d.id);
+    },
+
+    async linkDevice(userId: number, deviceId: number): Promise<void> {
+      try {
+        await call('POST', '/api/permissions', { userId, deviceId });
+      } catch (e) {
+        if (!(e instanceof TraccarError) || e.status !== 400) throw e;
+      }
+    },
+
+    /** Opens a web session (cookie) for the live WebSocket feed. */
+    async sessionCookie(): Promise<string> {
+      let res: Response;
+      try {
+        res = await fetch(`${base}/api/session`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ email: opts.user, password: opts.password }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (e) {
+        throw new TraccarError(0, `traccar unreachable: ${(e as Error).message}`);
+      }
+      if (!res.ok) throw new TraccarError(res.status, `traccar session → ${res.status}`);
+      const cookie = (res.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+      if (!cookie) throw new TraccarError(500, 'traccar session without cookie');
+      return cookie;
+    },
+
+    socketUrl(): string {
+      return `${base.replace(/^http/, 'ws')}/api/socket`;
+    },
+
     /** Links a geofence to a device so Traccar raises enter/exit events for it. Already linked = fine. */
     async linkGeofence(deviceId: number, geofenceId: number): Promise<void> {
       try {
