@@ -465,7 +465,11 @@ function TrackingMap({
     ref.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [focus]);
 
-  return <div ref={ref} className={cn('h-[60vh] min-h-[360px] w-full', picking && 'cursor-crosshair')} data-testid="track-map" />;
+  return <div ref={ref} className={cn(
+        // isolate keeps Leaflet's own z-indexes (400–1000) inside the map, under dialogs and the app header
+        'relative isolate z-0 h-[55dvh] min-h-[300px] w-full sm:h-[60vh] sm:min-h-[360px]',
+        picking && 'cursor-crosshair',
+      )} data-testid="track-map" />;
 }
 
 function ago(ms: number): string {
@@ -535,7 +539,7 @@ function BusTrackCard({ bus, now, onFocus, onCommands }: { bus: TrackedBus; now:
       ) : (
         <p className="text-sm text-muted">{tr.noFix}</p>
       )}
-      <div className="flex flex-wrap gap-2">
+      <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
         <Button size="sm" onClick={onFocus} disabled={!p} data-testid="track-focus">
           <Crosshair className="h-4 w-4" aria-hidden />
           {tr.showOnMap}
@@ -593,7 +597,7 @@ function CommandsDialog({ bus, universityId, onClose }: { bus: TrackedBus; unive
                 inputMode="numeric"
                 min={10}
                 max={200}
-                className="max-w-[10rem]"
+                className="min-w-0 flex-1 sm:max-w-[10rem] sm:flex-none"
                 value={limit}
                 onChange={(e) => setLimit(e.target.value)}
                 data-testid="track-speed-limit"
@@ -613,7 +617,7 @@ function CommandsDialog({ bus, universityId, onClose }: { bus: TrackedBus; unive
           {has('positionPeriodic') ? (
             <Field label={tr.positionPeriodic} htmlFor={ids.interval} hint={tr.positionPeriodicHint}>
               <div className="flex gap-2">
-                <Select id={ids.interval} className="max-w-[12rem]" value={frequency} onChange={(e) => setFrequency(e.target.value)}>
+                <Select id={ids.interval} className="min-w-0 flex-1 sm:max-w-[12rem] sm:flex-none" value={frequency} onChange={(e) => setFrequency(e.target.value)}>
                   {INTERVALS.map((s) => (
                     <option key={s} value={s}>
                       {tr.seconds(s)}
@@ -635,7 +639,7 @@ function CommandsDialog({ bus, universityId, onClose }: { bus: TrackedBus; unive
           {has('alarmArm') || has('alarmDisarm') ? (
             <div className="space-y-2">
               <p className="text-sm text-muted">{tr.alarmArmHint}</p>
-              <div className="flex flex-wrap gap-2">
+              <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
                 {has('alarmArm') ? (
                   <Button size="sm" disabled={send.isPending} onClick={() => send.mutate({ type: 'alarmArm' })}>
                     {tr.alarmArm}
@@ -651,7 +655,9 @@ function CommandsDialog({ bus, universityId, onClose }: { bus: TrackedBus; unive
           ) : null}
         </div>
         <div className="flex justify-end">
-          <Button onClick={onClose}>{t.common.close}</Button>
+          <Button className="w-full sm:w-auto" onClick={onClose}>
+            {t.common.close}
+          </Button>
         </div>
       </div>
     </Dialog>
@@ -675,7 +681,7 @@ function EventsCard({ universityId, busIds }: { universityId: string; busIds: Se
   const danger = (e: TrackEvent) => e.type === 'alarm' || e.type === 'deviceOverspeed';
   return (
     <Card className="space-y-3 p-4">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <CardTitle className="mb-0">{tr.events}</CardTitle>
         <label className="flex items-center gap-2 text-sm" htmlFor={id}>
           {tr.eventsHours}
@@ -805,7 +811,7 @@ function ZoneDialog({ universityId, point, onClose }: { universityId: string; po
             data-testid="zone-radius"
           />
         </Field>
-        <div className="flex justify-end gap-3">
+        <div className="grid grid-cols-2 gap-3 sm:flex sm:justify-end">
           <Button onClick={onClose}>{t.common.cancel}</Button>
           <Button type="submit" variant="secondary" disabled={!valid || save.isPending} data-testid="zone-save">
             {save.isPending ? t.common.saving : t.common.save}
