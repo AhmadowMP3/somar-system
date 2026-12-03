@@ -61,6 +61,7 @@ Logins are `login code + password`; the app turns the code into the synthetic em
 | `VITE_APP_NAME` | – | app title |
 | `VITE_STUDENT_EMAIL_DOMAIN` | – | must equal `SUPABASE_STUDENT_EMAIL_DOMAIN` |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | push | web push; push is disabled (in-app bell still works) when empty |
+| `TRACCAR_URL` / `TRACCAR_USER` / `TRACCAR_PASSWORD` | tracking | Traccar GPS server and an **administrator** account on it; «تتبع الباصات» shows «التتبع غير مفعّل» when the URL is empty |
 | `VITE_VAPID_PUBLIC_KEY` | push | same public key, for the browser |
 | `BOOTSTRAP_ADMIN_CODE` / `BOOTSTRAP_ADMIN_PASSWORD` | once | first admin (step 1.8) |
 | `DISABLE_CRON` | – | `true` to disable the scheduler (e.g. a second replica) |

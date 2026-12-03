@@ -56,6 +56,11 @@ export const arShared = {
     PUSH_DISABLED: 'الإشعارات الفورية غير مفعلة على الخادم',
     NO_RECIPIENTS: 'لا يوجد مستلمون لهذا الإشعار',
     UNIVERSITY_REQUIRED: 'يرجى اختيار الجامعة',
+    TRACKING_OFF: 'التتبع غير مفعّل على الخادم (لم يُضبط خادم Traccar)',
+    TRACKING_UNREACHABLE: 'تعذر الاتصال بخادم التتبع، حاول بعد قليل',
+    NO_TRACKER: 'لا توجد قطعة GPS مربوطة بهذا الباص',
+    TRACKER_NOT_READY: 'القطعة لم تُسجَّل بعد على خادم التتبع، افتح صفحة التتبع وأعد المحاولة',
+    COMMAND_UNSUPPORTED: 'هذه القطعة لا تدعم هذا الأمر',
   } as Record<string, string>,
 
   import: {

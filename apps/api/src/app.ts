@@ -16,6 +16,7 @@ import { scanRoutes } from './routes/scan.js';
 import { staffRoutes } from './routes/staff.js';
 import { staticRoutes } from './routes/static.js';
 import { studentRoutes } from './routes/students.js';
+import { trackingRoutes } from './routes/tracking.js';
 import { createPushService, type PushService } from './services/push.js';
 
 export type BuiltApp = { app: FastifyInstance; ctx: AppContext & { push: PushService } };
@@ -80,6 +81,7 @@ export async function buildApp(cfg: Config, opts: { logger?: boolean } = {}): Pr
     await notificationRoutes(scope, { ...ctx, push });
     await mapRoutes(scope, ctx);
     await feedbackRoutes(scope, ctx);
+    await trackingRoutes(scope, ctx);
   });
   await probeRoutes(app, cfg);
   await staticRoutes(app, cfg);

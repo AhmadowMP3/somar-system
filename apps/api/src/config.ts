@@ -30,6 +30,10 @@ const envSchema = z.object({
   WEB_DIST_DIR: z.string().default(resolve(here, '../../web/dist')),
   /** OSRM-compatible routing service for route map paths; empty = straight lines between stops. */
   ROUTING_URL: z.string().default('https://router.project-osrm.org'),
+  /** Traccar GPS server (bus tracking); empty URL = tracking is off. The user must be a Traccar admin. */
+  TRACCAR_URL: z.string().default(''),
+  TRACCAR_USER: z.string().default(''),
+  TRACCAR_PASSWORD: z.string().default(''),
 });
 
 export type Config = z.infer<typeof envSchema> & { version: string };

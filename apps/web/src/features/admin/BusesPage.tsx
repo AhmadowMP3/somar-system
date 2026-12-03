@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Bus, ChevronDown, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Bus, ChevronDown, Pencil, Plus, Satellite, Trash2 } from 'lucide-react';
 import { useId, useState, type FormEvent } from 'react';
 import { damascusDate, formatTime } from '@somar/shared';
 import { DirectionBadge } from '@/components/common';
 import { ConfirmDialog, Dialog, useToast } from '@/components/ui/overlay';
-import { Button, Card, Field, Input, Switch } from '@/components/ui/primitives';
+import { Badge, Button, Card, Field, Input, Switch } from '@/components/ui/primitives';
 import { EmptyState, PageHeader, QueryState } from '@/components/ui/states';
 import { t } from '@/i18n/ar';
 import { errorMessage } from '@/lib/errors';
@@ -49,7 +49,18 @@ function BusesBody({ universityId }: { universityId: string }) {
     queryFn: async () =>
       unwrap(await supabase.rpc('bus_day_stats', { p_university_id: universityId, p_date: date })) as BusStat[],
   });
+  const trackers = useQuery({
+    queryKey: ['bus-trackers', universityId],
+    queryFn: async () =>
+      new Map(
+        (unwrap(await supabase.from('buses').select('id, tracker_imei').eq('university_id', universityId)) as { id: string; tracker_imei: string | null }[]).map(
+          (r) => [r.id, r.tracker_imei],
+        ),
+      ),
+  });
   const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ['bus-trackers', universityId] });
+    void qc.invalidateQueries({ queryKey: ['tracking'] });
     void qc.invalidateQueries({ queryKey: ['bus-stats', universityId] });
     void qc.invalidateQueries({ queryKey: ['scan-buses'] });
     void qc.invalidateQueries({ queryKey: ['buses', universityId] });
@@ -94,6 +105,7 @@ function BusesBody({ universityId }: { universityId: string }) {
               <li key={bus.bus_id}>
                 <BusCard
                   bus={bus}
+                  tracked={Boolean(trackers.data?.get(bus.bus_id))}
                   date={date}
                   onToggle={(active) => toggle.mutate({ id: bus.bus_id, active })}
                   onEdit={() => setEditing(bus)}
@@ -104,7 +116,15 @@ function BusesBody({ universityId }: { universityId: string }) {
           </ul>
         )}
       </QueryState>
-      {editing ? <BusDialog universityId={universityId} bus={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSaved={refresh} /> : null}
+      {editing ? (
+        <BusDialog
+          universityId={universityId}
+          bus={editing === 'new' ? null : editing}
+          trackerImei={editing === 'new' ? null : (trackers.data?.get(editing.bus_id) ?? null)}
+          onClose={() => setEditing(null)}
+          onSaved={refresh}
+        />
+      ) : null}
       <ConfirmDialog
         open={deleting !== null}
         onOpenChange={(o) => !o && setDeleting(null)}
@@ -121,12 +141,14 @@ function BusesBody({ universityId }: { universityId: string }) {
 
 function BusCard({
   bus,
+  tracked,
   date,
   onToggle,
   onEdit,
   onDelete,
 }: {
   bus: BusStat;
+  tracked: boolean;
   date: string;
   onToggle: (active: boolean) => void;
   onEdit: () => void;
@@ -148,6 +170,12 @@ function BusCard({
           </p>
         </div>
         <span className="flex shrink-0 items-center gap-2">
+          {tracked ? (
+            <Badge tone="info" data-testid="bus-tracked">
+              <Satellite className="h-4 w-4" aria-hidden />
+              {b.tracked}
+            </Badge>
+          ) : null}
           <ActiveBadge active={bus.is_active} />
           <Switch checked={bus.is_active} aria-label={t.common.active} onCheckedChange={onToggle} />
         </span>
@@ -238,11 +266,13 @@ function RiderList({ busId, date }: { busId: string; date: string }) {
 function BusDialog({
   universityId,
   bus,
+  trackerImei,
   onClose,
   onSaved,
 }: {
   universityId: string;
   bus: BusStat | null;
+  trackerImei: string | null;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -253,8 +283,11 @@ function BusDialog({
     plate_number: bus?.plate_number ?? '',
     seats: bus ? String(bus.seats) : '',
     is_active: bus?.is_active ?? true,
+    tracker_imei: trackerImei ?? '',
   });
-  const ids = { number: useId(), plate: useId(), seats: useId() };
+  const ids = { number: useId(), plate: useId(), seats: useId(), imei: useId() };
+  const imei = form.tracker_imei.replace(/\s+/g, '');
+  const imeiValid = imei === '' || /^[0-9]{10,20}$/.test(imei);
   const seats = Number(form.seats);
   const valid =
     form.bus_number.trim().length > 0 &&
@@ -263,7 +296,8 @@ function BusDialog({
     form.plate_number.trim().length <= 30 &&
     Number.isInteger(seats) &&
     seats >= 1 &&
-    seats <= 200;
+    seats <= 200 &&
+    imeiValid;
   const save = useMutation({
     mutationFn: async () => {
       const row = {
@@ -272,6 +306,7 @@ function BusDialog({
         plate_number: form.plate_number.trim(),
         seats,
         is_active: form.is_active,
+        tracker_imei: imei || null,
       };
       if (bus) unwrap(await supabase.from('buses').update(row).eq('id', bus.bus_id));
       else unwrap(await supabase.from('buses').insert(row));
@@ -324,6 +359,18 @@ function BusDialog({
             onChange={(e) => setForm({ ...form, plate_number: e.target.value })}
             required
             data-testid="bus-plate"
+          />
+        </Field>
+        <Field label={b.trackerImei} htmlFor={ids.imei} hint={b.trackerHint} error={imeiValid ? undefined : b.trackerInvalid}>
+          <Input
+            id={ids.imei}
+            dir="ltr"
+            inputMode="numeric"
+            className="font-mono"
+            value={form.tracker_imei}
+            maxLength={24}
+            onChange={(e) => setForm({ ...form, tracker_imei: e.target.value })}
+            data-testid="bus-imei"
           />
         </Field>
         <label className="flex items-center justify-between gap-3">
